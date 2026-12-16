@@ -3,7 +3,10 @@
 # onto a NEW machine. Run as root on the new machine.
 #
 # What it does:
-#   1. Installs Docker if missing (Debian/Ubuntu via get.docker.com; RHEL family via dnf)
+#   1. Installs Docker if missing, from Docker's package repository: on
+#      Debian/Ubuntu the repository's signing key is checked against Docker's
+#      published fingerprint before it's trusted; on the RHEL family dnf checks
+#      package signatures. No downloaded script is piped into a shell.
 #   2. Unpacks the backup into ~/authentik (same path the infra-TAK console expects)
 #   3. Starts ONLY postgresql + redis, waits for PostgreSQL to accept connections
 #   4. Restores database.sql into the fresh database
@@ -42,9 +45,44 @@ if ! command -v docker >/dev/null 2>&1; then
             dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
         dnf -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin
         systemctl enable --now docker
-    else
-        curl -fsSL https://get.docker.com | sh
+    elif command -v apt-get >/dev/null 2>&1 && [ -r /etc/os-release ]; then
+        # Docker's documented apt install, with the signing key verified first.
+        # Fingerprint published at https://docs.docker.com/engine/install/
+        DOCKER_KEY_FPR="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+        . /etc/os-release
+        case "${ID:-}" in
+            ubuntu|debian) DISTRO="$ID" ;;
+            *) case " ${ID_LIKE:-} " in
+                   *" ubuntu "*) DISTRO=ubuntu ;;
+                   *" debian "*) DISTRO=debian ;;
+                   *) echo "ERROR: unsupported distribution '${ID:-unknown}' — install Docker by hand, then re-run" >&2; exit 1 ;;
+               esac ;;
+        esac
+        CODENAME="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
+        [ -n "$CODENAME" ] || { echo "ERROR: can't tell the release codename — install Docker by hand, then re-run" >&2; exit 1; }
+        apt-get update -q
+        apt-get install -y -q ca-certificates curl gnupg
+        install -m 0755 -d /etc/apt/keyrings
+        KEY_TMP="$(mktemp)"
+        curl -fsSL --proto '=https' --tlsv1.2 "https://download.docker.com/linux/$DISTRO/gpg" -o "$KEY_TMP"
+        GOT_FPR="$(gpg --batch --with-colons --show-keys "$KEY_TMP" 2>/dev/null | awk -F: '/^fpr:/ {print $10; exit}')"
+        if [ "$GOT_FPR" != "$DOCKER_KEY_FPR" ]; then
+            rm -f "$KEY_TMP"
+            echo "ERROR: Docker's repository key has fingerprint '${GOT_FPR:-none}', expected $DOCKER_KEY_FPR." >&2
+            echo "       Not installing. Check https://docs.docker.com/engine/install/ and install Docker by hand." >&2
+            exit 1
+        fi
+        install -m 0644 "$KEY_TMP" /etc/apt/keyrings/docker.asc
+        rm -f "$KEY_TMP"
+        echo "    ✓ Docker repository key verified ($DOCKER_KEY_FPR)"
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$DISTRO $CODENAME stable" \
+            > /etc/apt/sources.list.d/docker.list
+        apt-get update -q
+        apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
         systemctl enable --now docker
+    else
+        echo "ERROR: no dnf or apt-get here — install Docker (with the compose plugin) by hand, then re-run" >&2
+        exit 1
     fi
 fi
 docker compose version >/dev/null 2>&1 || { echo "ERROR: docker compose plugin missing" >&2; exit 1; }
@@ -137,12 +175,18 @@ docker compose up -d
 echo "==> Waiting for Authentik API (first start pulls images + warms up; up to ~5 min)..."
 AK_TOKEN="$(grep -m1 '^AUTHENTIK_TOKEN=' "$AK_DIR/.env" | cut -d= -f2- || true)"
 [ -z "$AK_TOKEN" ] && AK_TOKEN="$(grep -m1 '^AUTHENTIK_BOOTSTRAP_TOKEN=' "$AK_DIR/.env" | cut -d= -f2- || true)"
+# The token goes to curl through a config file only root can read (0600), never
+# on the command line, where any local user could see it in the process list.
+CURL_CFG="$WORK/curl-auth.conf"
+( umask 077; printf 'header = "Authorization: Bearer %s"\n' "$AK_TOKEN" > "$CURL_CFG" )
+unset AK_TOKEN
 API_OK=""
 for i in $(seq 1 100); do
-    CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $AK_TOKEN" http://127.0.0.1:9090/api/v3/admin/version/ 2>/dev/null || true)"
+    CODE="$(curl -s -o /dev/null -w '%{http_code}' -K "$CURL_CFG" http://127.0.0.1:9090/api/v3/admin/version/ 2>/dev/null || true)"
     if [ "$CODE" = "200" ]; then API_OK=1; break; fi
     sleep 3
 done
+rm -f "$CURL_CFG"
 if [ -n "$API_OK" ]; then
     echo "    ✓ Authentik API is up and the bootstrap token works"
 else

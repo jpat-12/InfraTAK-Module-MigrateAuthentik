@@ -1,6 +1,6 @@
 # InfraTAK-Module-MigrateAuthentik
 
-**Current version: 1.1.0** — shown in the wizard page header (`v1.1.0` next
+**Current version: 1.10.1** — shown in the wizard page header (`v1.10.1` next
 to the title) and printed by `install.sh` after every sync. Bumped on every
 change that ships to installed consoles; no separate CHANGELOG, the commit
 log is the changelog. `MODULE_VERSION` in `migrate_authentik.py` is the
@@ -110,10 +110,57 @@ console integration. Safe to run even if the module isn't installed.
 4. **Point Console + Caddy at New Authentik Machine** — enter the IP from
    step 3 (or `127.0.0.1` if the New Authentik Machine IS this console) and
    click **Point console + Caddy now**. This updates `.config/settings.json`'s
-   `authentik_deployment` and rewrites the Caddy upstream.
+   `authentik_deployment` and rewrites the Caddy upstream. For another
+   machine, see *Caddy → Authentik transport* below: tick the private-network
+   box, or the step refuses to run.
 5. Finish the cutover manually: stop the Old Authentik Machine, verify
    DNS/firewall, run **Update Config & Reconnect** on the Authentik page,
    verify logins, then decommission the old box.
+
+## Security notes
+
+**Caddy → Authentik transport.** infra-TAK's Caddyfile proxies Authentik on
+its plain-HTTP port (9090). When Authentik moves to another machine, logins
+and session cookies cross the network between the console and that machine
+unencrypted. So the repoint step (and `authentik-repoint-caddy.sh`):
+
+- refuses a **public** address outright;
+- for a **private** address (RFC 1918, CGNAT/VPN ranges such as Tailscale's
+  100.64.0.0/10) runs only with an explicit opt-in: the *private network*
+  box in step 4, or `--allow-plain-http` on the command line. Give it only
+  when the path between the two machines is a network you trust (same
+  LAN/VLAN, or a VPN such as WireGuard, ZeroTier or Tailscale);
+- needs nothing for local mode (`127.0.0.1`).
+
+An HTTPS upstream (Authentik's 9443 with certificate verification) would
+have to come from infra-TAK's own Caddyfile generator, since the console
+rewrites the Caddyfile from its settings; this module doesn't change that.
+
+**SSH.** Prefer SSH keys. *Generate SSH key* → *Install SSH key* uses the
+password once; when the key then works, the wizard switches that machine to
+key auth and stops keeping the password. Choosing key auth always discards
+a saved password. Passwords go to `sshpass` through the environment, never
+the command line, and saved passwords are masked in the wizard's logs.
+Hosts and user names are validated before they're used in `ssh`/`scp`.
+
+**Backup file names.** The backup step only accepts the file name
+`authentik-backup.sh` generates (`authentik-backup-YYYYMMDD-HHMMSS.tar.gz`)
+in the expected folder; anything else stops the migration. Names are also
+shell-quoted in every command.
+
+**Restore script.** Docker is installed from Docker's package repository:
+on Debian/Ubuntu its signing key is checked against Docker's published
+fingerprint before it's trusted; on the RHEL family `dnf` checks package
+signatures. Nothing is piped from `curl` into a shell. The Authentik API
+token reaches `curl` through a 0600 config file, not the command line.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+Standard library only; covers the input checks above (Flask isn't needed).
 
 ## Files
 

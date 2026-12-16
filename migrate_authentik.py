@@ -22,9 +22,11 @@ Call register_routes(app, login_required, load_settings, save_settings,
                       ssh_probe, get_deploy_cfg) from app.py.
 """
 
+import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -33,7 +35,7 @@ import time
 # Bump on every change that ships to installed consoles (semver: breaking.feature.fix).
 # This is the single source of truth — install.sh reads it back out of this file with
 # grep, no separate VERSION file to keep in sync.
-MODULE_VERSION = '1.10.0'
+MODULE_VERSION = '1.10.1'
 
 MIGRATE_KEY = 'authentik_migration'
 MODULE_REPO_URL = 'https://github.com/jpat-12/InfraTAK-Module-MigrateAuthentik.git'
@@ -47,6 +49,18 @@ WORK_DIR = os.path.join(CONFIG_DIR, 'authentik-migrate')
 SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts', 'authentik-migrate')
 
 _IP_RE = re.compile(r'^\d{1,3}(\.\d{1,3}){3}$')
+# The only backup file name authentik-backup.sh ever produces. Anything else in
+# a backup step's output is refused, since that name is later used in commands.
+_BACKUP_NAME_RE = re.compile(r'^authentik-backup-\d{8}-\d{6}\.tar\.gz$')
+REMOTE_BACKUP_DIR = '/root'
+# SSH targets: a hostname or IPv4 address, and a plain user name. Neither may
+# start with '-', so they can't be read as ssh/scp options.
+_HOST_RE = re.compile(r'^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$')
+_USER_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_.-]{0,31}$')
+_AUTH_METHODS = ('ssh_key', 'password')
+
+# Saved SSH passwords seen this run, masked out of anything written to a log.
+_SECRETS = set()
 
 # In-memory state for the wizard's live log panel — mirrors the pattern used
 # by authentik_deploy_log/authentik_deploy_status elsewhere in the console.
@@ -60,16 +74,83 @@ UNINSTALL_LOG = []
 UNINSTALL_STATE = {'running': False, 'complete': False, 'error': False, 'restarted': False}
 
 
+def _remember_secret(value):
+    if value and len(value) >= 4:
+        _SECRETS.add(value)
+
+
+def _redact(text):
+    """Mask any saved SSH password that shows up in command output."""
+    text = '' if text is None else str(text)
+    for secret in _SECRETS:
+        text = text.replace(secret, '********')
+    return text
+
+
 def _mlog(msg):
-    MIGRATE_LOG.append(f'[{time.strftime("%H:%M:%S")}] {msg}')
+    MIGRATE_LOG.append(f'[{time.strftime("%H:%M:%S")}] {_redact(msg)}')
 
 
 def _sulog(msg):
-    SELF_UPDATE_LOG.append(f'[{time.strftime("%H:%M:%S")}] {msg}')
+    SELF_UPDATE_LOG.append(f'[{time.strftime("%H:%M:%S")}] {_redact(msg)}')
 
 
 def _uilog(msg):
-    UNINSTALL_LOG.append(f'[{time.strftime("%H:%M:%S")}] {msg}')
+    UNINSTALL_LOG.append(f'[{time.strftime("%H:%M:%S")}] {_redact(msg)}')
+
+
+def _backup_path_from_output(out, expected_dir):
+    """The tarball path from authentik-backup.sh's 'Backup complete:' line, or
+    None. The file must sit directly in expected_dir and carry the exact name
+    the script generates, so the name is safe to use in a command later."""
+    m = re.search(r'Backup complete: (\S+)', out or '')
+    if not m:
+        return None
+    path = m.group(1)
+    name = os.path.basename(path)
+    if not _BACKUP_NAME_RE.match(name):
+        return None
+    if os.path.normpath(os.path.dirname(path)) != os.path.normpath(expected_dir):
+        return None
+    return os.path.join(expected_dir, name)
+
+
+def _ssh_target_error(cfg, label):
+    """A reason the host/user can't be used as an SSH target, or None."""
+    host = (cfg.get('host') or '').strip()
+    user = (cfg.get('ssh_user') or 'root').strip() or 'root'
+    if host and not _HOST_RE.match(host):
+        return f"{label}: '{host}' isn't a valid hostname or IPv4 address."
+    if not _USER_RE.match(user):
+        return f"{label}: '{user}' isn't a valid SSH user name."
+    try:
+        port = int(cfg.get('ssh_port') or 22)
+    except (TypeError, ValueError):
+        port = 0
+    if not 0 < port < 65536:
+        return f"{label}: SSH port must be a number from 1 to 65535."
+    return None
+
+
+def _clean_ssh_fields(data, previous):
+    """Common parsing for the two SSH credential forms. A password is kept only
+    for password auth; switching to key auth drops any saved password."""
+    auth = (data.get('auth_method') or 'ssh_key').strip()
+    if auth not in _AUTH_METHODS:
+        auth = 'ssh_key'
+    try:
+        port = int(data.get('ssh_port') or 22)
+    except (TypeError, ValueError):
+        port = 0
+    submitted_password = data.get('ssh_password') or ''
+    password = (submitted_password or previous.get('ssh_password', '')) if auth == 'password' else ''
+    return {
+        'ssh_user': (data.get('ssh_user') or 'root').strip() or 'root',
+        'ssh_port': port,
+        'auth_method': auth,
+        'ssh_key_path': (data.get('ssh_key_path') or '~/.ssh/id_ed25519').strip(),
+        'ssh_password': password,
+    }, bool(auth == 'password' and not submitted_password and password)
 
 
 def _load_state(load_settings):
@@ -95,7 +176,11 @@ def _ssh_preflight(cfg, label):
     """Catch known-broken SSH configs before ever touching the network, so
     failures read as a clear cause instead of a generic 'Permission denied'.
     Returns an error string, or None if the config looks usable."""
+    target_error = _ssh_target_error(cfg, label)
+    if target_error:
+        return target_error
     if (cfg.get('auth_method') or 'ssh_key') == 'password':
+        _remember_secret(cfg.get('ssh_password') or '')
         if not (cfg.get('ssh_password') or '').strip():
             return (f"{label} is set to password auth but no password is saved (page reloads clear the "
                     f"password field — it never re-fills). Re-enter it and save, then try again.")
@@ -127,6 +212,29 @@ def _diagnose_ssh_failure(out):
     return None
 
 
+def _plain_http_problem(new_ip, allow_plain_http):
+    """Why the console must not proxy Authentik over plain HTTP to new_ip, or
+    None. Caddy reaches Authentik's HTTP port (9090), so for another machine
+    that's only acceptable across a private network, and only when the operator
+    says so explicitly."""
+    try:
+        addr = ipaddress.ip_address(new_ip)
+    except ValueError:
+        return f'invalid IP: {new_ip}'
+    if addr.is_loopback:
+        return None
+    if addr.is_global:
+        return (f'{new_ip} is a public address. Caddy would send Authentik traffic (logins, session '
+                'cookies) to it unencrypted over port 9090. Reach the New Authentik Machine over a private '
+                'network instead (same LAN/VLAN, or a VPN such as WireGuard, ZeroTier or Tailscale) and '
+                'use that address.')
+    if not allow_plain_http:
+        return (f'Caddy will reach Authentik at http://{new_ip}:9090 without encryption. Confirm that the '
+                'path between this console and that machine is a private network you trust (tick the box '
+                'in step 4), or use 127.0.0.1 if Authentik runs on this console.')
+    return None
+
+
 def _install_ssh_key_via_password(cfg, host, one_time_password):
     """ssh-copy-id equivalent: append this console's public key to the target's
     authorized_keys, authenticating with a password supplied just for this call
@@ -139,6 +247,12 @@ def _install_ssh_key_via_password(cfg, host, one_time_password):
         pubkey = f.read().strip()
     if shutil.which('sshpass') is None:
         return False, "sshpass isn't installed on this console — needed to install the key over password auth. Install it (e.g. `apt install sshpass`)."
+    target_error = _ssh_target_error(dict(cfg, host=host), 'New Authentik Machine')
+    if target_error:
+        return False, target_error
+    if not re.match(r'^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+) [A-Za-z0-9+/=]+( [^\'\n]*)?$', pubkey):
+        return False, 'The public key file does not look like an OpenSSH public key'
+    _remember_secret(one_time_password)
     user = (cfg.get('ssh_user') or 'root').strip() or 'root'
     port = str(int(cfg.get('ssh_port') or 22))
     remote_cmd = (
@@ -155,7 +269,7 @@ def _install_ssh_key_via_password(cfg, host, one_time_password):
     except Exception as e:
         return False, str(e)
     if r.returncode != 0:
-        out = ((r.stderr or '') + (r.stdout or '')).strip()
+        out = _redact(((r.stderr or '') + (r.stdout or '')).strip())
         hint = _diagnose_ssh_failure(out)
         return False, (hint or out or 'install failed')
     return True, None
@@ -222,6 +336,9 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
         return bool(host)
 
     def _scp_to_new_machine(cfg, local_path, remote_path):
+        target_error = _ssh_target_error(cfg, 'SSH target')
+        if target_error:
+            return False, target_error
         host = cfg['host']
         user = (cfg.get('ssh_user') or 'root').strip() or 'root'
         port = str(int(cfg.get('ssh_port') or 22))
@@ -229,13 +346,14 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
         scp_cmd = ['scp', '-P', port, '-o', 'StrictHostKeyChecking=accept-new']
         if key_path:
             scp_cmd.extend(['-i', os.path.expanduser(key_path)])
-        scp_cmd.extend([local_path, f'{user}@{host}:{remote_path}'])
+        scp_cmd.extend(['--', local_path, f'{user}@{host}:{shlex.quote(remote_path)}'])
         env = os.environ.copy()
         if (cfg.get('auth_method') or 'ssh_key') == 'password' and cfg.get('ssh_password'):
+            _remember_secret(cfg['ssh_password'])
             scp_cmd = ['sshpass', '-e'] + scp_cmd
             env['SSHPASS'] = cfg['ssh_password']
         r = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=600, env=env)
-        return r.returncode == 0, ((r.stdout or '') + (r.stderr or ''))
+        return r.returncode == 0, _redact((r.stdout or '') + (r.stderr or ''))
 
     # ------------------------------------------------------------------
     # Page
@@ -269,17 +387,13 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
         # blank submission here almost always means "unchanged", not "clear
         # it" -- keep whatever was previously saved unless a new value was
         # actually typed in.
-        submitted_password = data.get('ssh_password') or ''
-        new_machine = {
-            'host': (data.get('host') or '').strip(),
-            'ssh_user': (data.get('ssh_user') or 'root').strip() or 'root',
-            'ssh_port': int(data.get('ssh_port') or 22),
-            'auth_method': (data.get('auth_method') or 'ssh_key').strip(),
-            'ssh_key_path': (data.get('ssh_key_path') or '~/.ssh/id_ed25519').strip(),
-            'ssh_password': submitted_password or _new_machine_cfg().get('ssh_password', ''),
-        }
+        fields, password_kept = _clean_ssh_fields(data, _new_machine_cfg())
+        new_machine = dict(fields, host=(data.get('host') or '').strip())
+        target_error = _ssh_target_error(new_machine, 'New Authentik Machine')
+        if target_error:
+            return jsonify({'success': False, 'error': target_error}), 400
         _save_state(load_settings, save_settings, new_machine=new_machine)
-        return jsonify({'success': True, 'password_kept': bool(not submitted_password and new_machine['ssh_password'])})
+        return jsonify({'success': True, 'password_kept': password_kept})
 
     @app.route('/api/authentik/migrate/new-machine/test-ssh', methods=['POST'])
     @login_required
@@ -291,6 +405,7 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
         if preflight_error:
             return jsonify({'success': False, 'output': preflight_error})
         ok, out = ssh_probe(cfg, 'echo ok && uname -a', timeout=15)
+        out = _redact(out)
         if not ok:
             hint = _diagnose_ssh_failure(out)
             if hint:
@@ -342,7 +457,16 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
         if not host:
             return jsonify({'success': False, 'error': 'New Authentik Machine host not configured'}), 400
         ok, err = _install_ssh_key_via_password(cfg, host, pwd)
-        return jsonify({'success': ok, 'error': None if ok else err})
+        if not ok:
+            return jsonify({'success': False, 'error': err})
+        # Prefer the key from now on: if it works, switch to key auth and stop
+        # keeping a password for this machine.
+        kp = (cfg.get('ssh_key_path') or '').strip() or '/root/.ssh/infra-tak-authentik-new'
+        key_cfg = dict(cfg, auth_method='ssh_key', ssh_key_path=kp, ssh_password='')
+        key_ok, _out = ssh_probe(key_cfg, 'true', timeout=15)
+        if key_ok:
+            _save_state(load_settings, save_settings, new_machine=key_cfg)
+        return jsonify({'success': True, 'error': None, 'switched_to_key': bool(key_ok)})
 
     # ------------------------------------------------------------------
     # Old Authentik Machine SSH credentials -- fixes authentik_deployment.remote
@@ -357,12 +481,11 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
         if ak_cfg.get('target_mode') != 'remote':
             return jsonify({'error': 'Old Authentik Machine is not configured as remote'}), 400
         remote = ak_cfg.get('remote') or {}
-        submitted_password = data.get('ssh_password') or ''
-        remote['ssh_user'] = (data.get('ssh_user') or 'root').strip() or 'root'
-        remote['ssh_port'] = int(data.get('ssh_port') or 22)
-        remote['auth_method'] = (data.get('auth_method') or 'ssh_key').strip()
-        remote['ssh_key_path'] = (data.get('ssh_key_path') or '~/.ssh/id_ed25519').strip()
-        remote['ssh_password'] = submitted_password or remote.get('ssh_password', '')
+        fields, _kept = _clean_ssh_fields(data, remote)
+        target_error = _ssh_target_error(dict(remote, **fields), 'Old Authentik Machine')
+        if target_error:
+            return jsonify({'success': False, 'error': target_error}), 400
+        remote.update(fields)
         ak_cfg['remote'] = remote
         settings2['authentik_deployment'] = ak_cfg
         save_settings(settings2)
@@ -378,6 +501,7 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
         if preflight_error:
             return jsonify({'success': False, 'output': preflight_error})
         ok, out = ssh_probe(cfg, 'echo ok && uname -a', timeout=15)
+        out = _redact(out)
         if not ok:
             hint = _diagnose_ssh_failure(out)
             if hint:
@@ -411,7 +535,7 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
                     MIGRATE_STATE.update({'running': False, 'error': True})
                     return
                 _mlog('Running backup on the Old Authentik Machine (pg_dump, no downtime)...')
-                ok, out = ssh_probe(current, 'bash /root/authentik-backup.sh /root', timeout=600)
+                ok, out = ssh_probe(current, f'bash /root/authentik-backup.sh {shlex.quote(REMOTE_BACKUP_DIR)}', timeout=600)
                 _mlog(out)
                 if not ok:
                     hint = _diagnose_ssh_failure(out)
@@ -419,12 +543,12 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
                         _mlog(f'HINT: {hint}')
                     MIGRATE_STATE.update({'running': False, 'error': True})
                     return
-                m = re.search(r'Backup complete: (\S+\.tar\.gz)', out)
-                if not m:
-                    _mlog('ERROR: could not determine backup tarball path from script output')
+                remote_tarball = _backup_path_from_output(out, REMOTE_BACKUP_DIR)
+                if not remote_tarball:
+                    _mlog('ERROR: the backup step did not report a backup file with the expected name '
+                          f'({REMOTE_BACKUP_DIR}/authentik-backup-YYYYMMDD-HHMMSS.tar.gz) — refusing to continue')
                     MIGRATE_STATE.update({'running': False, 'error': True})
                     return
-                remote_tarball = m.group(1)
                 local_tarball = os.path.join(WORK_DIR, os.path.basename(remote_tarball))
                 _mlog(f'Pulling {remote_tarball} back to console...')
                 user = (current.get('ssh_user') or 'root').strip() or 'root'
@@ -433,25 +557,24 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
                 scp_cmd = ['scp', '-P', port, '-o', 'StrictHostKeyChecking=accept-new']
                 if key_path:
                     scp_cmd.extend(['-i', os.path.expanduser(key_path)])
-                scp_cmd.extend([f'{user}@{current["host"]}:{remote_tarball}', local_tarball])
+                scp_cmd.extend(['--', f'{user}@{current["host"]}:{shlex.quote(remote_tarball)}', local_tarball])
                 env = os.environ.copy()
                 if (current.get('auth_method') or 'ssh_key') == 'password' and current.get('ssh_password'):
                     scp_cmd = ['sshpass', '-e'] + scp_cmd
                     env['SSHPASS'] = current['ssh_password']
                 r = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=600, env=env)
                 if r.returncode != 0:
-                    _mlog(f'ERROR: failed to pull tarball back: {r.stderr}')
+                    _mlog(f'ERROR: failed to pull tarball back: {_redact(r.stderr)}')
                     MIGRATE_STATE.update({'running': False, 'error': True})
                     return
             else:
                 _mlog('Old Authentik Machine is this console — running backup locally (pg_dump, no downtime)...')
-                ok, out = _run_local(f'bash "{backup_script}" "{WORK_DIR}"', timeout=600)
+                ok, out = _run_local(f'bash {shlex.quote(backup_script)} {shlex.quote(WORK_DIR)}', timeout=600)
                 _mlog(out)
                 if not ok:
                     MIGRATE_STATE.update({'running': False, 'error': True})
                     return
-                m = re.search(r'Backup complete: (\S+\.tar\.gz)', out)
-                local_tarball = m.group(1) if m else None
+                local_tarball = _backup_path_from_output(out, WORK_DIR)
                 if not local_tarball or not os.path.exists(local_tarball):
                     _mlog('ERROR: could not determine backup tarball path from script output')
                     MIGRATE_STATE.update({'running': False, 'error': True})
@@ -506,7 +629,12 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
                 MIGRATE_STATE.update({'running': False, 'error': True})
                 return
             restore_script = os.path.join(SCRIPTS_DIR, 'authentik-restore.sh')
-            remote_tarball = f'/root/{os.path.basename(tarball)}'
+            tarball_name = os.path.basename(tarball)
+            if not _BACKUP_NAME_RE.match(tarball_name):
+                _mlog(f'ERROR: the saved backup has an unexpected file name ({tarball_name!r}) — run the backup step again')
+                MIGRATE_STATE.update({'running': False, 'error': True})
+                return
+            remote_tarball = f'{REMOTE_BACKUP_DIR}/{tarball_name}'
             _mlog(f'Copying backup + restore script to {cfg["host"]}...')
             ok, out = _scp_to_new_machine(cfg, tarball, remote_tarball)
             if not ok:
@@ -528,7 +656,7 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
             if force:
                 _mlog('Running restore with --force: this WIPES the New Authentik Machine\'s current ~/authentik (containers stopped, database volumes deleted) before restoring from the backup.')
             _mlog('Running restore on the New Authentik Machine (Docker install if needed, DB restore, stack up)...')
-            ok, out = ssh_probe(cfg, f'bash /root/authentik-restore.sh {remote_tarball}{force_flag}', timeout=900)
+            ok, out = ssh_probe(cfg, f'bash /root/authentik-restore.sh {shlex.quote(remote_tarball)}{force_flag}', timeout=900)
             _mlog(out)
             if not ok:
                 if not force and 'already exists' in out and '--force' in out:
@@ -565,7 +693,7 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
     # ------------------------------------------------------------------
     # Step 3 — point Caddy + console settings at the New Authentik Machine
     # ------------------------------------------------------------------
-    def _run_repoint(new_ip, cookie_header=''):
+    def _run_repoint(new_ip, cookie_header='', allow_plain_http=False):
         MIGRATE_STATE.update({'running': True, 'stage': 'repoint', 'complete': False, 'error': False})
         MIGRATE_LOG.clear()
         try:
@@ -574,8 +702,16 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
                 MIGRATE_STATE.update({'running': False, 'error': True})
                 return
             repoint_script = os.path.join(SCRIPTS_DIR, 'authentik-repoint-caddy.sh')
+            problem = _plain_http_problem(new_ip, allow_plain_http)
+            if problem:
+                _mlog(f'ERROR: {problem}')
+                MIGRATE_STATE.update({'running': False, 'error': True})
+                return
             _mlog(f'Pointing console + Caddy at {new_ip}:9090...')
-            ok, out = _run_local(f'bash "{repoint_script}" {new_ip}', timeout=60)
+            cmd = f'bash {shlex.quote(repoint_script)} {shlex.quote(new_ip)}'
+            if allow_plain_http:
+                cmd += ' --allow-plain-http'
+            ok, out = _run_local(cmd, timeout=60)
             _mlog(out)
             if ok:
                 _save_state(load_settings, save_settings, chosen_ip=new_ip)
@@ -595,7 +731,9 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
                         remote['ssh_port'] = new_cfg.get('ssh_port', 22)
                         remote['auth_method'] = new_cfg.get('auth_method', 'ssh_key')
                         remote['ssh_key_path'] = new_cfg.get('ssh_key_path', '')
-                        remote['ssh_password'] = new_cfg.get('ssh_password', '')
+                        # Only carry a password over for password auth; with a key, none is kept.
+                        remote['ssh_password'] = (new_cfg.get('ssh_password', '')
+                                                  if remote['auth_method'] == 'password' else '')
                         ak_cfg['remote'] = remote
                         settings2['authentik_deployment'] = ak_cfg
                         save_settings(settings2)
@@ -632,12 +770,16 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
             return jsonify({'error': 'Migration step already in progress'}), 409
         data = request.get_json() or {}
         new_ip = (data.get('ip') or '').strip()
+        allow_plain_http = data.get('allow_plain_http') is True
+        problem = _plain_http_problem(new_ip, allow_plain_http) if _IP_RE.match(new_ip) else f'invalid IP: {new_ip}'
+        if problem:
+            return jsonify({'error': problem}), 400
         # request.cookies only exists inside this request's context -- _run_repoint
         # runs in a background thread, where Flask's request proxy is unavailable,
         # so the cookie needed to call the TAK Portal API as this same logged-in
         # user has to be captured here and passed in explicitly.
         cookie_header = '; '.join(f'{k}={v}' for k, v in request.cookies.items())
-        threading.Thread(target=_run_repoint, args=(new_ip, cookie_header), daemon=True).start()
+        threading.Thread(target=_run_repoint, args=(new_ip, cookie_header, allow_plain_http), daemon=True).start()
         return jsonify({'success': True})
 
     @app.route('/api/authentik/migrate/log')
@@ -905,6 +1047,7 @@ a.back{color:var(--cyan);text-decoration:none;font-size:12px}
   <div class="card-title">4 &middot; Point Console + Caddy at New Authentik Machine</div>
   <div class="hint">Runs locally on this console. Enter the IP the restore step reported (or 127.0.0.1 if the New Authentik Machine IS this console).</div>
   <input class="form-input" id="caddy-ip" placeholder="New Authentik IP" value="{{ chosen_ip or '' }}">
+  <label class="hint" style="display:flex;gap:8px;align-items:flex-start;margin-bottom:12px"><input type="checkbox" id="caddy-plain-http" style="margin-top:2px"> <span>For another machine: Caddy reaches Authentik on port 9090 <b>without encryption</b>. Tick this only if that machine is on a private network you trust (same LAN/VLAN, or a VPN such as WireGuard, ZeroTier or Tailscale). Public addresses are refused.</span></label>
   <button class="btn btn-primary" id="btn-repoint" onclick="runRepoint()">Point console + Caddy now</button>
 </div>
 
@@ -956,7 +1099,7 @@ function goToStep(id){
 }
 function saveNewMachine(){
   fetch('/api/authentik/migrate/new-machine',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(collectNewMachine()),credentials:'same-origin'})
-    .then(r=>r.json()).then(d=>{document.getElementById('ssh-status').textContent=d.success?'saved':'error';});
+    .then(r=>r.json()).then(d=>{document.getElementById('ssh-status').textContent=d.success?'saved':(d.error||'error');});
 }
 function testNewMachineSsh(){
   var st=document.getElementById('ssh-status'); st.textContent='testing...'; st.className='status';
@@ -986,7 +1129,13 @@ function installNewMachineSshKey(){
   saveNewMachine();
   fetch('/api/authentik/migrate/new-machine/install-ssh-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw}),credentials:'same-origin'})
     .then(r=>r.json()).then(d=>{
-      st.textContent=d.success?'key installed — you can switch auth to SSH key now':(d.error||'install failed');
+      if(d.success && d.switched_to_key){
+        document.getElementById('new-auth').value='ssh_key';
+        document.getElementById('new-pass').value='';
+        st.textContent='key installed and working — switched to SSH key auth; the password is no longer kept';
+      } else {
+        st.textContent=d.success?'key installed — switch auth to SSH key and Save':(d.error||'install failed');
+      }
       st.className='status '+(d.success?'ok':'err');
     });
 }
@@ -1084,7 +1233,8 @@ function runRepoint(){
   setButtons(true);
   pollStage='repoint';
   var ip=document.getElementById('caddy-ip').value.trim();
-  fetch('/api/authentik/migrate/repoint',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ip:ip}),credentials:'same-origin'})
+  var allowPlain=document.getElementById('caddy-plain-http').checked;
+  fetch('/api/authentik/migrate/repoint',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ip:ip,allow_plain_http:allowPlain}),credentials:'same-origin'})
     .then(r=>r.json()).then(d=>{
       if(d.error){ alert(d.error); setButtons(false); return; }
       goToStep('step-log');
