@@ -35,7 +35,7 @@ import time
 # Bump on every change that ships to installed consoles (semver: breaking.feature.fix).
 # This is the single source of truth — install.sh reads it back out of this file with
 # grep, no separate VERSION file to keep in sync.
-MODULE_VERSION = '1.10.1'
+MODULE_VERSION = '1.11.0'
 
 MIGRATE_KEY = 'authentik_migration'
 MODULE_REPO_URL = 'https://github.com/jpat-12/InfraTAK-Module-MigrateAuthentik.git'
@@ -235,6 +235,217 @@ def _plain_http_problem(new_ip, allow_plain_http):
     return None
 
 
+# ----------------------------------------------------------------------
+# Dry run: read-only checks on both machines before anything is changed.
+# ----------------------------------------------------------------------
+# Free space wanted in the folder the backup tarball lands in (old machine)
+# and is copied to (new machine), and under Docker's data root on the new
+# machine (Authentik images + the restored database volume).
+DRY_RUN_MIN_BACKUP_FREE_KB = 1024 * 1024
+DRY_RUN_MIN_DOCKER_FREE_KB = 4 * 1024 * 1024
+
+# Read-only probe. Prints KEY=VALUE lines; changes nothing on the machine.
+_DRY_RUN_PROBE = r'''
+B=__BACKUP_DIR__
+echo "IS_ROOT=$([ "$(id -u)" = 0 ] && echo yes || echo no)"
+if command -v docker >/dev/null 2>&1; then
+  echo DOCKER=yes
+  if docker compose version >/dev/null 2>&1; then echo COMPOSE=yes; else echo COMPOSE=no; fi
+else
+  echo DOCKER=no
+fi
+AK=""
+for d in "$HOME/authentik" /root/authentik /opt/authentik; do
+  if [ -f "$d/docker-compose.yml" ]; then AK="$d"; break; fi
+done
+echo "AK_DIR=$AK"
+if [ -n "$AK" ]; then
+  echo "AK_TAG_ENV=$(grep -m1 '^AUTHENTIK_TAG=' "$AK/.env" 2>/dev/null | cut -d= -f2-)"
+  echo "AK_IMAGE_LINE=$(grep -m1 -E 'image:.*authentik.*server' "$AK/docker-compose.yml" 2>/dev/null)"
+  if command -v docker >/dev/null 2>&1; then
+    echo "AK_RUNNING=$(cd "$AK" && docker compose ps --status running --services 2>/dev/null | tr '\n' ' ')"
+  fi
+fi
+if [ -d "$B" ]; then
+  echo BACKUP_DIR=exists
+  if [ -w "$B" ]; then echo BACKUP_DIR_WRITABLE=yes; else echo BACKUP_DIR_WRITABLE=no; fi
+  echo "BACKUP_FREE_KB=$(df -Pk "$B" 2>/dev/null | awk 'NR==2{print $4}')"
+else
+  echo BACKUP_DIR=missing
+fi
+D=/var/lib/docker; [ -d "$D" ] || D=/
+echo "DOCKER_FREE_KB=$(df -Pk "$D" 2>/dev/null | awk 'NR==2{print $4}')"
+'''
+
+_PROBE_LINE_RE = re.compile(r'^([A-Z_]+)=(.*)$')
+
+
+def _dry_run_probe_command(backup_dir):
+    """The shell command that runs the read-only probe, for ssh_probe (remote)
+    or _run_local (this console). backup_dir is shell-quoted."""
+    script = _DRY_RUN_PROBE.replace('__BACKUP_DIR__', shlex.quote(backup_dir))
+    # One line, so it survives however ssh_probe passes it to the remote shell.
+    parts = []
+    for line in script.strip().splitlines():
+        line = line.strip()
+        parts.append(line + (' ' if line.endswith(('then', 'else', 'do')) else '; '))
+    return 'sh -c ' + shlex.quote(''.join(parts).strip())
+
+
+def _parse_probe_output(out):
+    """KEY=VALUE lines from the probe as a dict (other lines are ignored)."""
+    info = {}
+    for line in (out or '').splitlines():
+        m = _PROBE_LINE_RE.match(line.strip())
+        if m and m.group(1) not in info:
+            info[m.group(1)] = m.group(2).strip()
+    return info
+
+
+def _authentik_version(info):
+    """The Authentik version a machine's compose files pin, or ''."""
+    tag = (info.get('AK_TAG_ENV') or '').strip().strip('"\'')
+    if tag:
+        return tag
+    line = (info.get('AK_IMAGE_LINE') or '').strip()
+    m = re.search(r'AUTHENTIK_TAG:-([^}]+)\}', line)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r'authentik[\w./-]*server:([\w.-]+)', line)
+    return m.group(1) if m else ''
+
+
+def _free_kb(info, key):
+    try:
+        return int(info.get(key) or '')
+    except ValueError:
+        return None
+
+
+def _fmt_gib(kb):
+    return f'{kb / (1024 * 1024):.1f} GiB'
+
+
+def _evaluate_dry_run(old, new):
+    """Turn the probe results for both machines into a report.
+
+    old/new: {'label', 'reachable' (bool), 'error' (str), 'info' (parsed
+    probe output), 'backup_dir'}. Returns a list of (level, message), level
+    being 'ok', 'warn' or 'fail'. Any 'fail' means the migration would not
+    get through as things stand."""
+    report = []
+
+    def add(level, msg):
+        report.append((level, msg))
+
+    old_version = ''
+    for m in (old, new):
+        if not m.get('reachable'):
+            add('fail', f"{m['label']}: not reachable — {m.get('error') or 'no answer'}")
+        else:
+            add('ok', f"{m['label']}: reachable")
+            if m['info'].get('IS_ROOT') == 'no':
+                add('fail', f"{m['label']}: not running as root (the migration scripts need root)")
+
+    oi = old.get('info') or {}
+    if old.get('reachable'):
+        if not oi.get('AK_DIR'):
+            add('fail', f"{old['label']}: no Authentik install found (~/authentik, /root/authentik, /opt/authentik)")
+        else:
+            add('ok', f"{old['label']}: Authentik install at {oi['AK_DIR']}")
+            if 'postgresql' not in (oi.get('AK_RUNNING') or '').split():
+                add('fail', f"{old['label']}: Authentik's postgresql container isn't running (the backup needs it)")
+            old_version = _authentik_version(oi)
+            if old_version:
+                add('ok', f"{old['label']}: Authentik version {old_version}")
+            else:
+                add('warn', f"{old['label']}: couldn't read the Authentik version from its compose files")
+        if oi.get('DOCKER') != 'yes':
+            add('fail', f"{old['label']}: docker not found")
+
+    ni = new.get('info') or {}
+    if new.get('reachable'):
+        if ni.get('DOCKER') != 'yes':
+            add('warn', f"{new['label']}: docker not installed yet — the restore step installs it")
+        elif ni.get('COMPOSE') != 'yes':
+            add('fail', f"{new['label']}: docker is installed but the docker compose plugin is missing")
+        else:
+            add('ok', f"{new['label']}: docker and docker compose present")
+        if ni.get('AK_DIR'):
+            new_version = _authentik_version(ni)
+            add('warn', f"{new['label']}: Authentik is already installed at {ni['AK_DIR']}"
+                        + (f' (version {new_version})' if new_version else '')
+                        + ' — the restore step will ask before replacing it')
+            if new_version and old_version and new_version != old_version:
+                add('warn', f"Versions differ: {old['label']} has {old_version}, {new['label']} has "
+                            f"{new_version}. The restore uses the backup's pinned version ({old_version}).")
+        dkb = _free_kb(ni, 'DOCKER_FREE_KB')
+        if dkb is None:
+            add('warn', f"{new['label']}: couldn't read free space for Docker data")
+        elif dkb < DRY_RUN_MIN_DOCKER_FREE_KB:
+            add('fail', f"{new['label']}: only {_fmt_gib(dkb)} free for Docker data "
+                        f"(want {_fmt_gib(DRY_RUN_MIN_DOCKER_FREE_KB)})")
+        else:
+            add('ok', f"{new['label']}: {_fmt_gib(dkb)} free for Docker data")
+
+    for m in (old, new):
+        if not m.get('reachable'):
+            continue
+        info = m.get('info') or {}
+        bdir = m.get('backup_dir') or ''
+        if info.get('BACKUP_DIR') != 'exists':
+            add('fail', f"{m['label']}: backup folder {bdir} doesn't exist")
+            continue
+        if info.get('BACKUP_DIR_WRITABLE') != 'yes':
+            add('fail', f"{m['label']}: backup folder {bdir} isn't writable")
+        kb = _free_kb(info, 'BACKUP_FREE_KB')
+        if kb is None:
+            add('warn', f"{m['label']}: couldn't read free space in {bdir}")
+        elif kb < DRY_RUN_MIN_BACKUP_FREE_KB:
+            add('fail', f"{m['label']}: only {_fmt_gib(kb)} free in {bdir} "
+                        f"(want {_fmt_gib(DRY_RUN_MIN_BACKUP_FREE_KB)})")
+        else:
+            add('ok', f"{m['label']}: {_fmt_gib(kb)} free in {bdir}")
+    return report
+
+
+# ----------------------------------------------------------------------
+# Rollback: point console + Caddy back at the Old Authentik Machine.
+# ----------------------------------------------------------------------
+_SNAPSHOT_REMOTE_KEYS = ('host', 'ssh_user', 'ssh_port', 'auth_method', 'ssh_key_path')
+
+
+def _deployment_snapshot(ak_cfg):
+    """What authentik_deployment pointed at before a repoint, kept so the
+    repoint can be undone. Passwords are never copied into the snapshot."""
+    ak_cfg = ak_cfg or {}
+    if ak_cfg.get('target_mode') == 'remote' and ((ak_cfg.get('remote') or {}).get('host') or '').strip():
+        remote = ak_cfg.get('remote') or {}
+        return {'target_mode': 'remote',
+                'remote': {k: remote[k] for k in _SNAPSHOT_REMOTE_KEYS if k in remote}}
+    return {'target_mode': 'local'}
+
+
+def _rollback_target(state):
+    """(ip, snapshot) to roll back to: the Old Authentik Machine recorded
+    before the last repoint. With no record, Authentik on this console
+    (127.0.0.1), the usual starting point. ip is None when the recorded
+    host isn't an IPv4 address (the repoint script only takes IPv4)."""
+    snap = (state or {}).get('previous_deployment') or {'target_mode': 'local'}
+    if snap.get('target_mode') != 'remote':
+        return '127.0.0.1', {'target_mode': 'local'}
+    host = ((snap.get('remote') or {}).get('host') or '').strip()
+    return (host if _IP_RE.match(host) else None), snap
+
+
+def _repoint_command(script, ip, allow_plain_http=False):
+    """The authentik-repoint-caddy.sh call used by both repoint and rollback."""
+    cmd = f'bash {shlex.quote(script)} {shlex.quote(ip)}'
+    if allow_plain_http:
+        cmd += ' --allow-plain-http'
+    return cmd
+
+
 def _install_ssh_key_via_password(cfg, host, one_time_password):
     """ssh-copy-id equivalent: append this console's public key to the target's
     authorized_keys, authenticating with a password supplied just for this call
@@ -368,6 +579,7 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
             old_machine=_old_machine_cfg(),
             last_backup=state.get('last_backup'),
             chosen_ip=state.get('chosen_ip'),
+            rollback_ip=_rollback_target(state)[0],
             module_version=MODULE_VERSION,
         )
 
@@ -707,14 +919,21 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
                 _mlog(f'ERROR: {problem}')
                 MIGRATE_STATE.update({'running': False, 'error': True})
                 return
+            # Remember where Authentik was before this repoint, so the rollback
+            # step can point back at it. A second repoint to the same machine
+            # (a retry) keeps the earlier record instead of overwriting it.
+            before = get_deploy_cfg(load_settings(), 'authentik_deployment')
+            snapshot = _deployment_snapshot(before)
+            before_host = (snapshot.get('remote') or {}).get('host')
+            already_there = (before_host == new_ip) or (snapshot['target_mode'] == 'local' and new_ip == '127.0.0.1')
             _mlog(f'Pointing console + Caddy at {new_ip}:9090...')
-            cmd = f'bash {shlex.quote(repoint_script)} {shlex.quote(new_ip)}'
-            if allow_plain_http:
-                cmd += ' --allow-plain-http'
-            ok, out = _run_local(cmd, timeout=60)
+            ok, out = _run_local(_repoint_command(repoint_script, new_ip, allow_plain_http), timeout=60)
             _mlog(out)
             if ok:
-                _save_state(load_settings, save_settings, chosen_ip=new_ip)
+                if already_there:
+                    _save_state(load_settings, save_settings, chosen_ip=new_ip)
+                else:
+                    _save_state(load_settings, save_settings, chosen_ip=new_ip, previous_deployment=snapshot)
                 # authentik-repoint-caddy.sh only ever sets host/target_mode — it
                 # deliberately doesn't touch SSH credentials. Without them, every
                 # other console feature that needs remote SSH access (Update
@@ -780,6 +999,145 @@ def register_routes(app, login_required, load_settings, save_settings, ssh_probe
         # user has to be captured here and passed in explicitly.
         cookie_header = '; '.join(f'{k}={v}' for k, v in request.cookies.items())
         threading.Thread(target=_run_repoint, args=(new_ip, cookie_header, allow_plain_http), daemon=True).start()
+        return jsonify({'success': True})
+
+    # ------------------------------------------------------------------
+    # Dry run — read-only checks on both machines; changes nothing
+    # ------------------------------------------------------------------
+    def _probe_machine(label, cfg, backup_dir):
+        """Run the read-only probe on one machine. cfg None = this console."""
+        result = {'label': label, 'reachable': False, 'error': '', 'info': {}, 'backup_dir': backup_dir}
+        cmd = _dry_run_probe_command(backup_dir)
+        if cfg is None:
+            ok, out = _run_local(cmd, timeout=60)
+        else:
+            preflight_error = _ssh_preflight(cfg, label)
+            if preflight_error:
+                result['error'] = preflight_error
+                return result
+            ok, out = ssh_probe(cfg, cmd, timeout=60)
+            out = _redact(out)
+            if not ok:
+                result['error'] = _diagnose_ssh_failure(out) or (out.strip()[-300:] or 'SSH failed')
+                return result
+        result['info'] = _parse_probe_output(out)
+        # A probe that ran prints at least DOCKER=...; anything else means it didn't.
+        result['reachable'] = bool(ok or result['info']) and 'DOCKER' in result['info']
+        if not result['reachable'] and not result['error']:
+            result['error'] = out.strip()[-300:] or 'probe produced no output'
+        return result
+
+    def _run_dry_run():
+        MIGRATE_STATE.update({'running': True, 'stage': 'dry-run', 'complete': False, 'error': False, 'needs_force': False})
+        MIGRATE_LOG.clear()
+        try:
+            _mlog('Dry run: read-only checks on both machines. Nothing is changed.')
+            current_cfg = get_deploy_cfg(load_settings(), 'authentik_deployment')
+            old_remote = current_cfg.get('remote', {}) or {}
+            if current_cfg.get('target_mode') == 'remote' and (old_remote.get('host') or '').strip():
+                _mlog(f"Old Authentik Machine is remote ({old_remote.get('host')}) — checking over SSH...")
+                old = _probe_machine('Old Authentik Machine', old_remote, REMOTE_BACKUP_DIR)
+            else:
+                _mlog('Old Authentik Machine is this console — checking locally...')
+                old = _probe_machine('Old Authentik Machine', None, WORK_DIR)
+            new_cfg = _new_machine_cfg()
+            if not _ssh_new_machine_ok(new_cfg):
+                new = {'label': 'New Authentik Machine', 'reachable': False,
+                       'error': 'not configured — fill in step 1 first', 'info': {}, 'backup_dir': REMOTE_BACKUP_DIR}
+            else:
+                _mlog(f"Checking New Authentik Machine ({new_cfg.get('host')}) over SSH...")
+                new = _probe_machine('New Authentik Machine', new_cfg, REMOTE_BACKUP_DIR)
+            report = _evaluate_dry_run(old, new)
+            marks = {'ok': 'OK  ', 'warn': 'WARN', 'fail': 'FAIL'}
+            for level, msg in report:
+                _mlog(f'{marks[level]} {msg}')
+            fails = sum(1 for level, _ in report if level == 'fail')
+            warns = sum(1 for level, _ in report if level == 'warn')
+            if fails:
+                _mlog(f'Dry run: {fails} problem(s) to fix before migrating, {warns} warning(s). Nothing was changed.')
+            else:
+                _mlog(f'Dry run passed with {warns} warning(s). Nothing was changed.')
+            _save_state(load_settings, save_settings, last_dry_run={
+                'created': time.strftime('%Y-%m-%d %H:%M:%S'), 'passed': not fails,
+                'report': [list(r) for r in report],
+            })
+            MIGRATE_STATE.update({'running': False, 'complete': not fails, 'error': bool(fails), 'stage': 'dry-run'})
+        except Exception as e:
+            _mlog(f'ERROR: {e}')
+            MIGRATE_STATE.update({'running': False, 'error': True})
+
+    @app.route('/api/authentik/migrate/dry-run', methods=['POST'])
+    @login_required
+    def authentik_migrate_dry_run():
+        if MIGRATE_STATE.get('running'):
+            return jsonify({'error': 'Migration step already in progress'}), 409
+        threading.Thread(target=_run_dry_run, daemon=True).start()
+        return jsonify({'success': True})
+
+    # ------------------------------------------------------------------
+    # Rollback — point console + Caddy back at the Old Authentik Machine,
+    # through the same authentik-repoint-caddy.sh the repoint step uses.
+    # ------------------------------------------------------------------
+    def _run_rollback(cookie_header='', allow_plain_http=False):
+        MIGRATE_STATE.update({'running': True, 'stage': 'rollback', 'complete': False, 'error': False, 'needs_force': False})
+        MIGRATE_LOG.clear()
+        try:
+            ip, snapshot = _rollback_target(_load_state(load_settings))
+            if not ip:
+                host = (snapshot.get('remote') or {}).get('host')
+                _mlog(f"ERROR: the Old Authentik Machine was recorded as '{host}', not an IPv4 address. "
+                      'Run authentik-repoint-caddy.sh by hand with its IP.')
+                MIGRATE_STATE.update({'running': False, 'error': True})
+                return
+            problem = _plain_http_problem(ip, allow_plain_http)
+            if problem:
+                _mlog(f'ERROR: {problem}')
+                MIGRATE_STATE.update({'running': False, 'error': True})
+                return
+            where = 'this console (127.0.0.1)' if ip == '127.0.0.1' else ip
+            _mlog(f'Rolling back: pointing console + Caddy at the Old Authentik Machine on {where}...')
+            _mlog('The Old Authentik Machine must still be running. If you stopped it, start it first '
+                  '(cd ~/authentik && docker compose up -d) and run this again.')
+            repoint_script = os.path.join(SCRIPTS_DIR, 'authentik-repoint-caddy.sh')
+            ok, out = _run_local(_repoint_command(repoint_script, ip, allow_plain_http), timeout=60)
+            _mlog(out)
+            if ok:
+                if snapshot.get('target_mode') == 'remote':
+                    # The repoint copied the New Authentik Machine's SSH settings onto
+                    # authentik_deployment.remote; put the old machine's back.
+                    settings2 = load_settings()
+                    ak_cfg = settings2.get('authentik_deployment') or {}
+                    if ak_cfg.get('target_mode') == 'remote':
+                        remote = ak_cfg.get('remote') or {}
+                        remote.update(snapshot.get('remote') or {})
+                        remote['ssh_password'] = ''
+                        ak_cfg['remote'] = remote
+                        settings2['authentik_deployment'] = ak_cfg
+                        save_settings(settings2)
+                        _mlog("Restored the Old Authentik Machine's SSH settings on the console's Authentik target.")
+                        if remote.get('auth_method') == 'password':
+                            _mlog('WARNING: it uses password auth and passwords are not kept for rollback. '
+                                  "Re-enter it under step 2's SSH credentials.")
+                _save_state(load_settings, save_settings, chosen_ip='', previous_deployment=None)
+                if _takportal_installed():
+                    _mlog('Refreshing TAK Portal settings (AUTHENTIK_URL) and restarting it...')
+                    tp_ok, tp_msg = _trigger_takportal_reconfigure(load_settings, cookie_header)
+                    _mlog(('TAK Portal: ' if tp_ok else 'WARNING: TAK Portal reconfigure failed: ') + (tp_msg or ('ok' if tp_ok else 'unknown error')))
+                _mlog('Rollback done. Run Update Config & Reconnect on the Authentik page, then check a login.')
+            MIGRATE_STATE.update({'running': False, 'complete': ok, 'error': not ok, 'stage': 'rollback'})
+        except Exception as e:
+            _mlog(f'ERROR: {e}')
+            MIGRATE_STATE.update({'running': False, 'error': True})
+
+    @app.route('/api/authentik/migrate/rollback', methods=['POST'])
+    @login_required
+    def authentik_migrate_rollback():
+        if MIGRATE_STATE.get('running'):
+            return jsonify({'error': 'Migration step already in progress'}), 409
+        data = request.get_json() or {}
+        allow_plain_http = data.get('allow_plain_http') is True
+        cookie_header = '; '.join(f'{k}={v}' for k, v in request.cookies.items())
+        threading.Thread(target=_run_rollback, args=(cookie_header, allow_plain_http), daemon=True).start()
         return jsonify({'success': True})
 
     @app.route('/api/authentik/migrate/log')
@@ -998,6 +1356,8 @@ a.back{color:var(--cyan);text-decoration:none;font-size:12px}
   <div class="card-title">2 &middot; Back Up Old Authentik Machine <span style="text-transform:none;font-weight:400;color:var(--text-dim)">(wherever Authentik runs today)</span></div>
   <div class="hint">Auto-detected from infra-TAK's existing Authentik deployment config (local or remote) — nothing to fill in here. Live pg_dump, no downtime.</div>
   {% if last_backup %}<div class="hint">Last backup: {{ last_backup.path }} ({{ last_backup.created }})</div>{% endif %}
+  <div class="hint">Not sure both machines are ready? <b>Check first (dry run)</b> tests SSH to both, Docker, the Authentik version and free space in the backup folders, and reports in the live log. It changes nothing.</div>
+  <button class="btn btn-ghost" id="btn-dry-run" onclick="runStep('dry-run')">Check first (dry run)</button>
   <button class="btn btn-primary" id="btn-backup" onclick="runStep('backup')">Run backup</button>
   <a href="/api/authentik/migrate/backup/download"><button class="btn btn-ghost" {% if not last_backup %}disabled{% endif %}>Download tarball</button></a>
   {% if old_machine.host %}
@@ -1049,6 +1409,8 @@ a.back{color:var(--cyan);text-decoration:none;font-size:12px}
   <input class="form-input" id="caddy-ip" placeholder="New Authentik IP" value="{{ chosen_ip or '' }}">
   <label class="hint" style="display:flex;gap:8px;align-items:flex-start;margin-bottom:12px"><input type="checkbox" id="caddy-plain-http" style="margin-top:2px"> <span>For another machine: Caddy reaches Authentik on port 9090 <b>without encryption</b>. Tick this only if that machine is on a private network you trust (same LAN/VLAN, or a VPN such as WireGuard, ZeroTier or Tailscale). Public addresses are refused.</span></label>
   <button class="btn btn-primary" id="btn-repoint" onclick="runRepoint()">Point console + Caddy now</button>
+  <div class="hint" style="margin-top:16px">Something wrong after the switch? <b>Roll back</b> points the console + Caddy back at the Old Authentik Machine{% if rollback_ip %} ({{ rollback_ip }}){% endif %}, using the same script. The Old Authentik Machine must still be running. For an old machine on another host, the private-network box above applies too.</div>
+  <button class="btn btn-danger" id="btn-rollback" onclick="runRollback()">Roll back to Old Authentik Machine</button>
 </div>
 
 <div class="card" id="step-log">
@@ -1218,7 +1580,7 @@ function pollLog(){
   });
 }
 function setButtons(disabled){
-  ['btn-backup','btn-restore','btn-repoint'].forEach(id=>document.getElementById(id).disabled=disabled);
+  ['btn-dry-run','btn-backup','btn-restore','btn-repoint','btn-rollback'].forEach(id=>document.getElementById(id).disabled=disabled);
 }
 function runStep(step, extraBody){
   setButtons(true);
@@ -1240,6 +1602,10 @@ function runRepoint(){
       goToStep('step-log');
       pollTimer=setInterval(pollLog,1500); pollLog();
     });
+}
+function runRollback(){
+  if(!confirm('Point the console + Caddy back at the Old Authentik Machine?\\n\\nIt must still be running. Users who logged in on the New Authentik Machine will need to log in again.')) return;
+  runStep('rollback', {allow_plain_http: document.getElementById('caddy-plain-http').checked});
 }
 function selfUpdate(){
   var st=document.getElementById('su-status'); st.textContent='updating...'; st.className='status';

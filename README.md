@@ -1,11 +1,11 @@
 # InfraTAK-Module-MigrateAuthentik
 
-**Current version: 1.10.1** — shown in the wizard page header (`v1.10.1` next
+**Current version: 1.11.0** — shown in the wizard page header (`v1.11.0` next
 to the title) and printed by `install.sh` after every sync. Bumped on every
-change that ships to installed consoles; no separate CHANGELOG, the commit
-log is the changelog. `MODULE_VERSION` in `migrate_authentik.py` is the
-single source of truth — `install.sh` and the self-update log both read it
-back out with `grep` rather than tracking it separately.
+change that ships to installed consoles; see [Changelog](#changelog).
+`MODULE_VERSION` in `migrate_authentik.py` is the single source of truth —
+`install.sh` and the self-update log both read it back out with `grep`
+rather than tracking it separately.
 
 Adds a **"🔁 Migrate"** button to the Authentik page of an
 [infra-TAK](https://github.com/jpat-12/infra-TAK) console. It moves an
@@ -22,9 +22,11 @@ into the console process.
 
 | Wizard step | Runs on | Script |
 |---|---|---|
+| Check first (dry run, optional) | both machines, read-only | — |
 | Back up Old Authentik Machine | wherever Authentik lives today — detected automatically (local console box, or the console's configured remote) | `authentik-backup.sh` |
 | Copy + restore on New Authentik Machine | the new machine, over SSH with credentials you enter in the wizard | `authentik-restore.sh` |
 | Point console + Caddy at New Authentik Machine | this console host | `authentik-repoint-caddy.sh` |
+| Roll back (if needed) | this console host | `authentik-repoint-caddy.sh` (pointed back at the Old Authentik Machine) |
 
 **Old Authentik Machine** = wherever Authentik runs today (nothing to
 configure — the module reads it from infra-TAK's existing deployment
@@ -99,7 +101,15 @@ console integration. Safe to run even if the module isn't installed.
 1. **New Authentik Machine** — enter the destination box's host/IP and SSH
    credentials (key or password), then **Test SSH**. This is the machine
    you're moving Authentik *to*.
-2. **Back Up Old Authentik Machine** — click **Run backup**. Nothing to fill
+2. **Back Up Old Authentik Machine** — optionally click **Check first (dry
+   run)**: it checks, without changing anything, that both machines answer
+   (SSH for remote ones), that Docker and the compose plugin are there (on
+   the New Authentik Machine a missing Docker is only a warning, since the
+   restore installs it), which Authentik version the Old Authentik Machine
+   pins and whether the New one already has Authentik, and that the backup
+   folders exist, are writable and have room (at least 1 GiB, plus 4 GiB for
+   Docker data on the New Authentik Machine). Results go to the live log as
+   OK / WARN / FAIL. Then click **Run backup**. Nothing to fill
    in; it auto-detects wherever Authentik runs today. No downtime; it's a
    live `pg_dump`. Avoid making admin changes in Authentik between this step
    and cutover.
@@ -113,7 +123,17 @@ console integration. Safe to run even if the module isn't installed.
    `authentik_deployment` and rewrites the Caddy upstream. For another
    machine, see *Caddy → Authentik transport* below: tick the private-network
    box, or the step refuses to run.
-5. Finish the cutover manually: stop the Old Authentik Machine, verify
+5. **Roll back** (only if something is wrong after step 4) — click **Roll
+   back to Old Authentik Machine** in step 4. It runs the same
+   `authentik-repoint-caddy.sh` against the address Authentik had before the
+   repoint (`127.0.0.1` when it ran on this console, the usual case), puts
+   the old machine's SSH settings back on the console's Authentik target
+   (passwords aren't kept for this: re-enter one if the old machine uses
+   password auth) and refreshes TAK Portal. The Old Authentik Machine must
+   still be running, so roll back before you stop or decommission it. For
+   an old machine on another host the private-network box applies, as for
+   the repoint.
+6. Finish the cutover manually: stop the Old Authentik Machine, verify
    DNS/firewall, run **Update Config & Reconnect** on the Authentik page,
    verify logins, then decommission the old box.
 
@@ -160,7 +180,8 @@ token reaches `curl` through a 0600 config file, not the command line.
 python3 -m unittest discover -s tests
 ```
 
-Standard library only; covers the input checks above (Flask isn't needed).
+Standard library only; covers the input checks above, the dry-run report
+and the rollback command (Flask isn't needed).
 
 ## Files
 
@@ -171,3 +192,84 @@ Standard library only; covers the input checks above (Flask isn't needed).
   (also runnable standalone, same as in infra-TAK proper).
 - `install.sh` — install/update entry point (see above).
 - `uninstall.sh` — removes the module's console integration (see above).
+
+## Changelog
+
+Reconstructed from the git history for versions before 1.11.0. The module
+was unversioned (1.0.0) until 1.1.0.
+
+### 1.11.0
+- Dry run: **Check first (dry run)** in step 2 checks both machines (SSH,
+  Docker and compose, Authentik version, existing install, backup folders and
+  free space) and reports in the live log without changing anything.
+- Rollback: **Roll back to Old Authentik Machine** in step 4 points the
+  console + Caddy back at where Authentik ran before the repoint, through the
+  same `authentik-repoint-caddy.sh`. The repoint step now records that
+  address (without any password) so it can be undone.
+- Changelog added to this README.
+
+### 1.10.1
+- Backup file names must match what `authentik-backup.sh` generates, in the
+  expected folder; paths are shell-quoted in every command.
+- SSH hosts, user names and ports are validated before `ssh`/`scp`.
+- Repointing Caddy at another machine over Authentik's plain-HTTP port needs
+  an explicit private-network opt-in; public addresses are refused.
+- `authentik-restore.sh` installs Docker from Docker's package repository
+  after checking the signing key; the API token is passed to `curl` through
+  a 0600 config file.
+- SSH keys are preferred over saved passwords; saved passwords are masked in
+  logs.
+- Unit tests for the input checks.
+
+### 1.10.0
+- After a repoint, TAK Portal's settings (AUTHENTIK_URL) are refreshed and
+  the container restarted.
+
+### 1.9.3
+- Fix a JavaScript syntax error that broke every button on the wizard page.
+
+### 1.9.2
+- The New Authentik Machine's default SSH key is now
+  `/root/.ssh/infra-tak-authentik-new`.
+
+### 1.9.1
+- Fix *Generate SSH key* for the Old Authentik Machine not saving the auth
+  method.
+
+### 1.9.0
+- *Generate SSH key* / *Install SSH key* for both machines.
+
+### 1.8.1
+- Show/hide toggle and `autocomplete=new-password` on SSH password fields.
+
+### 1.8.0
+- Edit the Old Authentik Machine's SSH credentials directly in the wizard.
+
+### 1.7.0
+- SSH failures are diagnosed into a plain-language hint instead of raw
+  error text.
+
+### 1.6.1
+- A blank password field no longer erases the saved SSH password.
+
+### 1.6.0
+- On repoint, the New Authentik Machine's SSH credentials are copied onto
+  the console's Authentik deployment target.
+
+### 1.5.0
+- Full-width layout; module update and removal moved behind a settings
+  gear; the step highlight stays until clicked.
+
+### 1.4.0
+- Ask before overwriting an existing `~/authentik` on the New Authentik
+  Machine; make sure the `infratak` Docker network exists on restore.
+
+### 1.3.0
+- Fix self-update and uninstall being cut off by their own console restart.
+
+### 1.2.0
+- Scroll to the next wizard step when a step succeeds.
+
+### 1.1.0
+- Module versioning: `MODULE_VERSION` shown in the wizard header, by
+  `install.sh` and in the self-update log.
