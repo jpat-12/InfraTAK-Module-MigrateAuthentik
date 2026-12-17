@@ -12,13 +12,29 @@
 #      validates, and reloads Caddy (rolls back the file if validation fails)
 #
 # Usage:
-#   sudo bash authentik-repoint-caddy.sh [NEW_IP]
+#   sudo bash authentik-repoint-caddy.sh [NEW_IP] [--allow-plain-http]
 #   Pass 127.0.0.1 if Authentik now runs on this same machine (local mode).
+#
+# Transport: Caddy reaches Authentik on its HTTP port (9090). For another
+# machine that traffic (logins, session cookies) is unencrypted, so:
+#   - a public address is refused;
+#   - a private address (RFC 1918, CGNAT/VPN ranges) needs --allow-plain-http,
+#     your statement that the path between the two machines is a private
+#     network you trust (same LAN/VLAN, or WireGuard/ZeroTier/Tailscale).
+# Local mode (127.0.0.1 or this machine's own address) needs neither.
 
 set -euo pipefail
 
 CADDYFILE=/etc/caddy/Caddyfile
-NEW_IP="${1:-}"
+NEW_IP=""
+ALLOW_PLAIN_HTTP=0
+for arg in "$@"; do
+    case "$arg" in
+        --allow-plain-http) ALLOW_PLAIN_HTTP=1 ;;
+        -*) echo "ERROR: unknown option $arg" >&2; exit 1 ;;
+        *) NEW_IP="$arg" ;;
+    esac
+done
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "ERROR: run as root (sudo bash $0 ...)" >&2
@@ -78,6 +94,24 @@ else
     NEW_UP="$NEW_IP:9090"
 fi
 echo "==> New upstream: $NEW_UP (target mode: $TARGET_MODE)"
+
+if [ "$TARGET_MODE" = "remote" ]; then
+    SCOPE="$(python3 -c 'import ipaddress,sys; a=ipaddress.ip_address(sys.argv[1]); print("public" if a.is_global else "private")' "$NEW_IP")"
+    if [ "$SCOPE" = "public" ]; then
+        echo "ERROR: $NEW_IP is a public address. Caddy would send Authentik traffic to it" >&2
+        echo "       unencrypted (http, port 9090). Connect the two machines over a private" >&2
+        echo "       network (LAN/VLAN or a VPN such as WireGuard/ZeroTier/Tailscale) and use" >&2
+        echo "       that address. Nothing was changed." >&2
+        exit 1
+    fi
+    if [ "$ALLOW_PLAIN_HTTP" != "1" ]; then
+        echo "ERROR: Caddy will reach Authentik at http://$NEW_UP without encryption." >&2
+        echo "       Re-run with --allow-plain-http only if the path between this console and" >&2
+        echo "       $NEW_IP is a private network you trust. Nothing was changed." >&2
+        exit 1
+    fi
+    echo "    ! Plain HTTP to $NEW_UP allowed (--allow-plain-http): private network only."
+fi
 
 echo "==> Probing http://$NEW_UP ..."
 CODE="$(curl -s -o /dev/null -m 8 -w '%{http_code}' "http://$NEW_UP/api/v3/root/config/" 2>/dev/null || true)"
