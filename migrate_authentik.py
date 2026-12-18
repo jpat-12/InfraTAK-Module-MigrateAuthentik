@@ -527,7 +527,9 @@ def _trigger_takportal_reconfigure(load_settings, cookie_header):
 def register_routes(app, login_required, load_settings, save_settings, ssh_probe, get_deploy_cfg):
     from flask import request, jsonify, render_template_string, send_file
 
-    os.makedirs(WORK_DIR, exist_ok=True)
+    # Backups in here hold every Authentik secret, so only the console's own user may read them.
+    os.makedirs(WORK_DIR, mode=0o700, exist_ok=True)
+    os.chmod(WORK_DIR, 0o700)
 
     def _new_machine_cfg():
         return _load_state(load_settings).get('new_machine', {}) or {}
