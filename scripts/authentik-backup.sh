@@ -94,7 +94,8 @@ cat "$STAGE/manifest.txt" | sed 's/^/    /'
 echo "==> Creating tarball..."
 mkdir -p "$OUT_DIR"
 TARBALL="$OUT_DIR/$BACKUP_NAME.tar.gz"
-tar -C "$WORK" -czpf "$TARBALL" "$BACKUP_NAME"
+# umask so the tarball is never readable by others, not even before the chmod.
+( umask 077; tar -C "$WORK" -czpf "$TARBALL" "$BACKUP_NAME" )
 chmod 600 "$TARBALL"
 
 echo ""
