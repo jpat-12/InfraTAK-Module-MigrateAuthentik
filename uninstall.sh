@@ -27,7 +27,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 CONSOLE_DIR=""
-for d in /opt/infra-TAK /opt/infra-tak /root/infra-TAK /root/infra-tak "$HOME/infra-TAK" "$HOME/infra-tak"; do
+for d in /opt/infra-TAK /opt/infra-tak /opt/infratak /root/infra-TAK /root/infra-tak "$HOME/infra-TAK" "$HOME/infra-tak"; do
     if [ -f "$d/app.py" ]; then
         CONSOLE_DIR="$d"; break
     fi
