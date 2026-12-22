@@ -1,11 +1,28 @@
 # InfraTAK-Module-MigrateAuthentik
 
-**Current version: 1.11.1** — shown in the wizard page header (`v1.11.1` next
-to the title) and printed by `install.sh` after every sync. Bumped on every
-change that ships to installed consoles; see [Changelog](#changelog).
-`MODULE_VERSION` in `migrate_authentik.py` is the single source of truth —
-`install.sh` and the self-update log both read it back out with `grep`
-rather than tracking it separately.
+Move the login system of your TAK server to another machine from a web page, without typing the migration commands
+yourself.
+
+**The words used here**
+
+- **[infra-TAK](https://github.com/takwerx/infra-TAK)** is a toolkit that installs and manages a TAK server (the
+  server behind the TAK family of team map apps) from a web page called the **console**.
+- **Authentik** is the part of it that handles user accounts and logins.
+
+**Is this for you?** Only if you run infra-TAK and want Authentik on a different machine, for example because the
+current one is too small. If your logins work and stay where they are, you don't need it.
+
+**Before you start, have ready:**
+
+- `root` access to the infra-TAK console server, and a console version the button works on (see
+  [Which infra-TAK versions](#which-infra-tak-versions))
+- A second machine, reachable over SSH, for Authentik to move to, with at least 5 GiB free
+- A private network or VPN between the two machines (see [Security notes](#security-notes))
+- A time when it's fine for logins to stop for a while, and a tested way back: keep the old machine running until
+  everyone can sign in
+
+**In short:** [install the module](#install), open **Authentik → 🔁 Migrate** in the console, then follow
+[the wizard](#using-the-wizard). Start with **Check first (dry run)**, which changes nothing.
 
 Adds a **"🔁 Migrate"** button to the Authentik page of an
 [infra-TAK](https://github.com/jpat-12/infra-TAK) console. It moves an
@@ -184,6 +201,15 @@ on Debian/Ubuntu its signing key is checked against Docker's published
 fingerprint before it's trusted; on the RHEL family `dnf` checks package
 signatures. Nothing is piped from `curl` into a shell. The Authentik API
 token reaches `curl` through a 0600 config file, not the command line.
+
+## Version
+
+**Current version: 1.11.1** — shown in the wizard page header (`v1.11.1` next
+to the title) and printed by `install.sh` after every sync. Bumped on every
+change that ships to installed consoles; see [Changelog](#changelog).
+`MODULE_VERSION` in `migrate_authentik.py` is the single source of truth —
+`install.sh` and the self-update log both read it back out with `grep`
+rather than tracking it separately.
 
 ## Tests
 
