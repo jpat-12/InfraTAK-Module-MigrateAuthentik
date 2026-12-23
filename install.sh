@@ -55,7 +55,7 @@ SRC_DIR="$MODULE_CHECKOUT_DIR"
 
 # --- 2. Locate the infra-TAK install (same search as authentik-repoint-caddy.sh) ---
 CONSOLE_DIR=""
-for d in /opt/infra-TAK /opt/infra-tak /root/infra-TAK /root/infra-tak "$HOME/infra-TAK" "$HOME/infra-tak"; do
+for d in /opt/infra-TAK /opt/infra-tak /opt/infratak /root/infra-TAK /root/infra-tak "$HOME/infra-TAK" "$HOME/infra-tak"; do
     if [ -f "$d/app.py" ]; then
         CONSOLE_DIR="$d"; break
     fi
@@ -68,6 +68,20 @@ if [ -z "$CONSOLE_DIR" ]; then
     exit 1
 fi
 echo "==> infra-TAK console: $CONSOLE_DIR"
+
+# --- 2b. Is this console one we can plug into? ----------------------------
+# Checked before anything is copied, so an unsupported console is left alone.
+# infra-TAK moved its pages out of app.py into templates/ and its modules into a
+# registry; the two places this installer hooks into are gone from those versions.
+CONSOLE_VERSION="$(sed -nE 's/^VERSION *= *"([^"]+)".*/\1/p' "$CONSOLE_DIR/app.py" | head -1)"
+if ! { grep -qF '[migrate_authentik] Failed to register' "$CONSOLE_DIR/app.py" \
+       || grep -qF '[esri] Failed to register Esri CoT Bridge module' "$CONSOLE_DIR/app.py"; } \
+   || ! grep -qF 'onclick="reconfigureAk()">🔄 Update config</button>' "$CONSOLE_DIR/app.py"; then
+    echo "ERROR: infra-TAK ${CONSOLE_VERSION:-(unknown version)} is too new for the Migrate button. Nothing was changed." >&2
+    echo "       You can still migrate by hand with the three scripts in $SRC_DIR/scripts." >&2
+    echo "       See 'Which infra-TAK versions' in $SRC_DIR/README.md." >&2
+    exit 1
+fi
 
 # --- 3. Sync module files into the console ------------------------------
 cp -f "$SRC_DIR/migrate_authentik.py" "$CONSOLE_DIR/migrate_authentik.py"
