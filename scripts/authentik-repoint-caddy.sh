@@ -43,7 +43,7 @@ fi
 
 # --- 1. Locate the console install (app.py + .config/settings.json) ---
 CONSOLE_DIR=""
-for d in /opt/infra-TAK /opt/infra-tak /root/infra-TAK /root/infra-tak "$HOME/infra-TAK" "$HOME/infra-tak"; do
+for d in /opt/infra-TAK /opt/infra-tak /opt/infratak /root/infra-TAK /root/infra-tak "$HOME/infra-TAK" "$HOME/infra-tak"; do
     if [ -f "$d/app.py" ] && [ -f "$d/.config/settings.json" ]; then
         CONSOLE_DIR="$d"; break
     fi
@@ -129,7 +129,8 @@ else
 fi
 
 # --- 3. settings.json (source of truth — console regenerates Caddyfile from it) ---
-cp -a "$SETTINGS" "$SETTINGS.bak-$(date +%Y%m%d-%H%M%S)"
+SETTINGS_BAK="$SETTINGS.bak-$(date +%Y%m%d-%H%M%S)"
+cp -a "$SETTINGS" "$SETTINGS_BAK"
 python3 - "$SETTINGS" "$TARGET_MODE" "$NEW_IP" <<'EOF'
 import json, sys
 path, mode, ip = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -165,8 +166,10 @@ else
 
     if command -v caddy >/dev/null 2>&1; then
         if ! caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
-            echo "ERROR: caddy validate failed — restoring previous Caddyfile" >&2
+            echo "ERROR: caddy validate failed — restoring previous Caddyfile and settings.json" >&2
             cp -a "$CADDY_BAK" "$CADDYFILE"
+            # Both or neither: the console rebuilds the Caddyfile from settings.json.
+            cp -a "$SETTINGS_BAK" "$SETTINGS"
             exit 1
         fi
         echo "    ✓ Caddyfile validates"

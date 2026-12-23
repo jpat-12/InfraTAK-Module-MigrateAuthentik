@@ -14,7 +14,8 @@ current one is too small. If your logins work and stay where they are, you don't
 
 **Before you start, have ready:**
 
-- `root` access to the infra-TAK console server
+- `root` access to the infra-TAK console server, and a console version the button works on (see
+  [Which infra-TAK versions](#which-infra-tak-versions))
 - A second machine, reachable over SSH, for Authentik to move to, with at least 5 GiB free
 - A private network or VPN between the two machines (see [Security notes](#security-notes))
 - A time when it's fine for logins to stop for a while, and a tested way back: keep the old machine running until
@@ -80,6 +81,17 @@ This:
    login_required, load_settings, save_settings)` convention infra-TAK
    already uses for `esri.py`.
 4. Restarts `takwerx-console` so the button shows up immediately.
+
+### Which infra-TAK versions
+
+The Migrate button plugs into two places in the console's `app.py`. Newer infra-TAK versions
+moved their pages into `templates/` and their modules into a registry, so those places are gone:
+v10.2.12-alpha and later (checked up to v10.5.1-alpha) don't have them. On such a console
+`install.sh` stops before it changes anything and says so. Updating the console past that point
+also removes a button that was already installed.
+
+The three scripts in `scripts/` don't depend on the console's pages. To migrate by hand on a
+newer console, follow [VERIFY.md](VERIFY.md) on test machines first.
 
 ## Updating
 
@@ -192,7 +204,7 @@ token reaches `curl` through a 0600 config file, not the command line.
 
 ## Version
 
-**Current version: 1.11.0** — shown in the wizard page header (`v1.11.0` next
+**Current version: 1.11.1** — shown in the wizard page header (`v1.11.1` next
 to the title) and printed by `install.sh` after every sync. Bumped on every
 change that ships to installed consoles; see [Changelog](#changelog).
 `MODULE_VERSION` in `migrate_authentik.py` is the single source of truth —
@@ -206,7 +218,10 @@ python3 -m unittest discover -s tests
 ```
 
 Standard library only; covers the input checks above, the dry-run report
-and the rollback command (Flask isn't needed).
+and the rollback command (Flask isn't needed). Run as root with PostgreSQL's
+server programs installed, it also runs the real backup and restore scripts
+between two throwaway databases, the repoint script, and the installer's
+version check. [VERIFY.md](VERIFY.md) is the full test on two real machines.
 
 ## Files
 
@@ -222,6 +237,16 @@ and the rollback command (Flask isn't needed).
 
 Reconstructed from the git history for versions before 1.11.0. The module
 was unversioned (1.0.0) until 1.1.0.
+
+### 1.11.1
+- `install.sh` checks that the console has the places the button plugs into
+  before it copies anything, and stops with a clear message if not.
+- If Caddy rejects the new Caddyfile, the repoint step now puts back
+  `settings.json` too. Before, the console kept the new address and would
+  have used it the next time it rebuilt the Caddyfile.
+- Backups and their folder are readable only by the console's own user.
+- The console is also found in `/opt/infratak`.
+- Tests that run the real scripts; VERIFY.md.
 
 ### 1.11.0
 - Dry run: **Check first (dry run)** in step 2 checks both machines (SSH,
