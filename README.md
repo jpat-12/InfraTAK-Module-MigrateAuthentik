@@ -3,6 +3,16 @@
 Move the login system of your TAK server to another machine from a web page, without typing the migration commands
 yourself.
 
+## What it looks like
+
+![Steps 1 and 2 of the wizard: a form for the new machine's address and SSH login, and buttons to check first, run the backup and download it](docs/images/migrate-wizard.png)
+
+*The first two steps of the wizard. Made-up data; the addresses are examples.*
+
+![The live log after a dry run: a list of checks marked OK, one marked WARN, and the line "Dry run passed with 1 warning(s). Nothing was changed."](docs/images/dry-run-log.png)
+
+*What **Check first (dry run)** reports in the live log. Made-up data.*
+
 **The words used here**
 
 - **[infra-TAK](https://github.com/takwerx/infra-TAK)** is a toolkit that installs and manages a TAK server (the
